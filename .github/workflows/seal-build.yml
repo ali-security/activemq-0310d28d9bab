@@ -1,0 +1,87 @@
+name: seal-build
+
+# ActiveMQ upstream has no GitHub Actions CI (it builds on ASF Jenkins, see
+# Jenkinsfile: JDK 1.8 + Maven 3, `mvn clean install` then `mvn test`). This
+# workflow mirrors that toolchain for the activemq-broker artifact.
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Surefire -Dtest selector; empty runs the full suite"
+        required: false
+        default: ""
+
+jobs:
+  broker:
+    name: activemq-broker build + module tests (JDK 8)
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+          cache: maven
+      - name: Build activemq-broker and its reactor dependencies, running their tests
+        run: |
+          java -version
+          mvn -version
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            mvn -B -e -fae package -pl activemq-broker -am \
+              -Dtest='${{ inputs.test-filter }}' -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false
+          else
+            mvn -B -e -fae package -pl activemq-broker -am
+          fi
+      - name: Print failing test output
+        if: failure()
+        run: |
+          for f in $(grep -l -E '<(failure|error)' */target/surefire-reports/TEST-*.xml 2>/dev/null); do
+            echo "=== $f"; tail -c 6000 "$f"
+          done
+      - name: Test summary and skip report
+        if: always()
+        run: python3 .github/workflows/seal-test-report.py activemq-openwire-generator activemq-client activemq-openwire-legacy activemq-jaas activemq-broker
+      - uses: actions/upload-artifact@v4
+        with:
+          name: activemq-broker-jars
+          path: |
+            activemq-broker/target/activemq-broker-5.16.6.jar
+            activemq-broker/target/activemq-broker-5.16.6-tests.jar
+          if-no-files-found: error
+
+  unit-tests-smoke:
+    name: activemq-unit-tests smoke suite (JDK 8)
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+          cache: maven
+      - name: Build activemq-unit-tests reactor dependencies (no tests)
+        # install:install puts the freshly built modules in ~/.m2 for the
+        # separate test invocation below without running the verify phase.
+        run: mvn -B -e package install:install -DskipTests -pl activemq-unit-tests -am
+      - name: Run activemq-unit-tests (upstream activemq.tests=smoke selection)
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            mvn -B -e test -pl activemq-unit-tests \
+              -Dtest='${{ inputs.test-filter }}' -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false
+          else
+            mvn -B -e test -pl activemq-unit-tests -Dactivemq.tests=smoke
+          fi
+      - name: Print failing test output
+        if: failure()
+        run: |
+          for f in $(grep -l -E '<(failure|error)' activemq-unit-tests/target/surefire-reports/TEST-*.xml 2>/dev/null); do
+            echo "=== $f"; tail -c 6000 "$f"
+          done
+      - name: Test summary and skip report
+        if: always()
+        run: python3 .github/workflows/seal-test-report.py activemq-unit-tests
+      - name: Drop locally built ActiveMQ artifacts from the Maven cache
+        if: always()
+        run: rm -rf ~/.m2/repository/org/apache/activemq/*/5.16.6
